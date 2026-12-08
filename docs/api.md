@@ -20,7 +20,7 @@ nav_order: 2
 
 With `AUTH_TOKEN` set, every endpoint except `/health` needs `Authorization: Bearer <token>` and answers 401 with `{"success": false, "error": "Unauthorized"}` without it. A request that puts `auth_token` in the query string is refused.
 
-Requests run one at a time, from HTTP and MCP alike, so only one action drives the X server at once.
+Requests run one at a time, from HTTP and MCP alike, so only one action drives the X server at once. When an HTTP client disconnects before its `POST /` action finishes, the action is cancelled and the next request runs; set your client timeout longer than the longest action you send.
 
 Every response carries `X-Request-Id` and `X-Trace-Id` headers. Send your own `X-Request-Id` (1 to 64 characters of `A-Za-z0-9._-`) to find the request in the JSON logs; anything else is replaced with a random ID.
 

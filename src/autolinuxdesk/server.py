@@ -12,17 +12,21 @@ Endpoints:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hmac
 import json
 import re
 import sys
 import uuid
+from collections.abc import Awaitable
 from typing import Any
 
 import uvicorn
 from fastapi import FastAPI, Request
 from fastmcp import FastMCP
+from starlette.datastructures import Headers, MutableHeaders, QueryParams
 from starlette.responses import JSONResponse, PlainTextResponse, Response, StreamingResponse
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from autolinuxdesk import actions, mcp_tools
 from autolinuxdesk.clipboard import redact_clipboard_params
@@ -52,6 +56,89 @@ log = get_logger(__name__)
 # X-Request-Id shape allowlist: it becomes a log field, so keep it short and plain.
 _REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 _UNAUTHORIZED = {"success": False, "error": "Unauthorized"}
+# How often a running POST / action checks that its client is still connected.
+_DISCONNECT_POLL_S = 0.5
+
+
+class _AuthMiddleware:
+    """Require the Bearer token on everything but /health when AUTH_TOKEN is set.
+
+    Plain ASGI rather than @app.middleware("http"): Starlette's
+    BaseHTTPMiddleware hands the endpoint a wrapped receive that never
+    reports the client's disconnect, so POST / could not cancel an action
+    whose client had given up.
+    """
+
+    def __init__(self, app: ASGIApp, settings: Settings) -> None:
+        self.app = app
+        self.settings = settings
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        token = self.settings.auth_token
+        if scope["type"] != "http" or not token or scope["path"] == "/health":
+            await self.app(scope, receive, send)
+            return
+        if "auth_token" in QueryParams(scope["query_string"]):
+            await JSONResponse(_UNAUTHORIZED, status_code=401)(scope, receive, send)
+            return
+        auth = Headers(scope=scope).get("Authorization", "")
+        if not hmac.compare_digest(auth.encode(), f"Bearer {token}".encode()):
+            await JSONResponse(_UNAUTHORIZED, status_code=401)(scope, receive, send)
+            return
+        await self.app(scope, receive, send)
+
+
+class _TraceMiddleware:
+    """Give each HTTP request a trace ID and a request ID, set for its logs and
+    returned as X-Trace-Id and X-Request-Id. Plain ASGI for the same reason as
+    _AuthMiddleware. Added last, so it is outermost and even 401 responses
+    carry both IDs."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        trace_id = new_trace_id()
+        request_id = _safe_request_id(Headers(scope=scope).get("X-Request-Id", ""))
+
+        async def send_with_ids(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                headers = MutableHeaders(scope=message)
+                headers["X-Request-Id"] = request_id
+                headers["X-Trace-Id"] = trace_id
+            await send(message)
+
+        trace_token = trace_id_var.set(trace_id)
+        rid_token = request_id_var.set(request_id)
+        try:
+            await self.app(scope, receive, send_with_ids)
+        finally:
+            trace_id_var.reset(trace_token)
+            request_id_var.reset(rid_token)
+
+
+async def _dispatch_while_connected(request: Request, dispatch: Awaitable[dict]) -> dict | None:
+    """Run dispatch, cancelling it if the HTTP client disconnects first.
+
+    Returns the action's result, or None when the client went away. The
+    cancelled action is awaited before this returns, so the caller releases
+    the request lock only once the action has stopped. Without this, an
+    action whose client gave up (a wait with a long timeout, a long sleep)
+    keeps the lock and every later request queues behind it.
+    """
+    task = asyncio.ensure_future(dispatch)
+    while True:
+        done, _ = await asyncio.wait({task}, timeout=_DISCONNECT_POLL_S)
+        if done:
+            return task.result()
+        if await request.is_disconnected():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+            return None
 
 
 def _safe_request_id(incoming: str) -> str:
@@ -101,34 +188,8 @@ def build_app(desk: Desk) -> FastAPI:  # noqa: C901 - route table
     mcp_app = build_mcp(registry).http_app(transport="streamable-http", path="/")
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=mcp_app.lifespan)
 
-    @app.middleware("http")
-    async def auth_middleware(request: Request, call_next: Any) -> Any:
-        """Require the Bearer token on everything but /health when AUTH_TOKEN is set."""
-        if settings.auth_token and request.url.path != "/health":
-            if "auth_token" in request.query_params:
-                return JSONResponse(_UNAUTHORIZED, status_code=401)
-            auth = request.headers.get("Authorization", "")
-            expected = f"Bearer {settings.auth_token}"
-            if not hmac.compare_digest(auth.encode(), expected.encode()):
-                return JSONResponse(_UNAUTHORIZED, status_code=401)
-        return await call_next(request)
-
-    # Starlette runs middlewares in reverse registration order, so this one
-    # is outermost and even 401 responses carry trace and request IDs.
-    @app.middleware("http")
-    async def trace_middleware(request: Request, call_next: Any) -> Any:
-        trace_id = new_trace_id()
-        request_id = _safe_request_id(request.headers.get("X-Request-Id", ""))
-        trace_token = trace_id_var.set(trace_id)
-        rid_token = request_id_var.set(request_id)
-        try:
-            response = await call_next(request)
-        finally:
-            trace_id_var.reset(trace_token)
-            request_id_var.reset(rid_token)
-        response.headers["X-Request-Id"] = request_id
-        response.headers["X-Trace-Id"] = trace_id
-        return response
+    app.add_middleware(_AuthMiddleware, settings=settings)
+    app.add_middleware(_TraceMiddleware)
 
     @app.post("/")
     async def handle_command(request: Request) -> JSONResponse:
@@ -147,10 +208,13 @@ def build_app(desk: Desk) -> FastAPI:  # noqa: C901 - route table
         _log_request(action, {key: value for key, value in cmd.items() if key != "action"})
         async with desk.lock:
             try:
-                result = await desk.dispatch(cmd)
+                result = await _dispatch_while_connected(request, desk.dispatch(cmd))
             except Exception as error:
                 log.exception("action failed", extra={"action": action})
                 return JSONResponse(fail(str(error)))
+        if result is None:
+            log.info("client disconnected, action cancelled", extra={"action": action})
+            return JSONResponse(fail("client disconnected; action cancelled"))
         result.pop(BINARY_KEY, None)
         return JSONResponse(result)
 

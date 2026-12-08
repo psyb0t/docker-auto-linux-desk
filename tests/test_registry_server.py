@@ -319,6 +319,73 @@ def test_set_clipboard_data_tool_sets_html():
     assert calls == [{"action": "set_clipboard", "format": "html", "text": "<b>x</b>"}]
 
 
+# A short poll so the disconnect tests finish fast; every test sets it.
+_FAST_POLL_S = 0.01
+
+
+class _FakeRequest:
+    """A request whose client disconnects after disconnect_after checks."""
+
+    def __init__(self, disconnect_after: int) -> None:
+        self.checks = 0
+        self.disconnect_after = disconnect_after
+
+    async def is_disconnected(self) -> bool:
+        self.checks += 1
+        return self.checks > self.disconnect_after
+
+
+def test_dispatch_is_cancelled_when_the_client_disconnects() -> None:
+    server._DISCONNECT_POLL_S = _FAST_POLL_S
+    state = {"cancelled": False}
+
+    async def long_action() -> dict:
+        try:
+            await asyncio.sleep(3600)
+        except asyncio.CancelledError:
+            state["cancelled"] = True
+            raise
+        return ok({})
+
+    async def scenario() -> object:
+        return await asyncio.wait_for(
+            server._dispatch_while_connected(_FakeRequest(disconnect_after=2), long_action()),
+            timeout=5,
+        )
+
+    assert asyncio.run(scenario()) is None
+    assert state["cancelled"]
+
+
+def test_dispatch_returns_the_result_while_the_client_stays() -> None:
+    server._DISCONNECT_POLL_S = _FAST_POLL_S
+
+    async def short_action() -> dict:
+        await asyncio.sleep(0.05)
+        return ok({"done": True})
+
+    result = asyncio.run(
+        server._dispatch_while_connected(_FakeRequest(disconnect_after=10**6), short_action())
+    )
+    assert result is not None and result["success"] and result["data"] == {"done": True}
+
+
+def test_dispatch_passes_an_action_error_through() -> None:
+    server._DISCONNECT_POLL_S = _FAST_POLL_S
+
+    async def failing_action() -> dict:
+        raise RuntimeError("boom")
+
+    message = ""
+    try:
+        asyncio.run(
+            server._dispatch_while_connected(_FakeRequest(disconnect_after=10**6), failing_action())
+        )
+    except RuntimeError as error:
+        message = str(error)
+    assert message == "boom"
+
+
 def main() -> None:
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     for test in tests:

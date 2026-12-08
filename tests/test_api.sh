@@ -161,6 +161,22 @@ test_run_script_api() {
     assert_success "$resp" "run_script yaml"
 }
 
+test_disconnect_cancels_action() {
+    # A client that gives up must not leave its action holding the request
+    # lock: the next request is answered at once, not after the 600 s sleep.
+    curl -s -m 2 -X POST "$BASE" -H "Content-Type: application/json" \
+        -d '{"action":"sleep","duration":600}' >/dev/null || true
+    local started elapsed
+    started=$(date +%s)
+    assert_success "$(curl -s -m 20 -X POST "$BASE" -H "Content-Type: application/json" \
+        -d '{"action":"sleep","duration":0}')" "action after a disconnected client" || return 1
+    elapsed=$(($(date +%s) - started))
+    [ "$elapsed" -le 5 ] || {
+        echo "  FAIL: next action waited ${elapsed}s behind the abandoned one"
+        return 1
+    }
+}
+
 test_mcp_tools() {
     local result
     result=$(python3 - "$BASE" <<'PY'
@@ -271,6 +287,7 @@ PY
 }
 
 ALL_TESTS+=(
+    test_disconnect_cancels_action
     test_health_state_and_actions
     test_desktop_screenshots
     test_events_and_handoff

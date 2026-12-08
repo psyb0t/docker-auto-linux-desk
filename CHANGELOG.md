@@ -2,6 +2,12 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.5.1] 2026-12-08
+
+### Fixed
+
+- A `POST /` action whose HTTP client disconnected kept running and held the request lock, so every later request waited behind it: a long `sleep`, or a plugin's wait with a long timeout, stalled the whole API with no error. The action is now cancelled when its client disconnects. The auth and trace middlewares are plain ASGI middleware, because Starlette's `BaseHTTPMiddleware` never passed the disconnect through to the endpoint.
+
 ## [0.5.0] 2026-11-20
 
 ### Added
