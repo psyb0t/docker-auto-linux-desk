@@ -529,6 +529,65 @@ def test_system_click_moves_then_presses_with_a_hold() -> None:
     assert landed != (400, 300)
 
 
+_LONG_SCROLL_NOTCHES = -3000
+_SHORT_SCROLL_NOTCHES = -3
+_CANCEL_AFTER_S = 0.3
+_QUIET_CHECK_S = 0.3
+
+
+def _scroll_count(fake: _FakePyAutoGUI) -> int:
+    return sum(1 for call in fake.calls if call[0] == "scroll")
+
+
+async def _start_then_cancel_long_scroll(instance: system_module.System) -> None:
+    task = asyncio.ensure_future(
+        input_actions._run_input(instance, instance.scroll, _LONG_SCROLL_NOTCHES),
+    )
+    await asyncio.sleep(_CANCEL_AFTER_S)
+    task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        return
+    raise AssertionError("a cancelled scroll must end with CancelledError")
+
+
+def test_stop_input_ends_a_pause_at_once() -> None:
+    instance, _, _ = _fake_system()
+    instance.stop_input()
+    try:
+        instance._sleep(60.0)
+    except system_module.InputCancelled:
+        return
+    raise AssertionError("a stopped pause must raise InputCancelled")
+
+
+def test_cancelled_scroll_stops_its_thread_before_the_cancel_finishes() -> None:
+    instance, fake, _ = _fake_system()
+
+    async def scenario() -> tuple[int, int]:
+        await _start_then_cancel_long_scroll(instance)
+        sent = _scroll_count(fake)
+        await asyncio.sleep(_QUIET_CHECK_S)
+        return sent, _scroll_count(fake)
+
+    sent_at_cancel, sent_later = asyncio.run(scenario())
+    assert 0 < sent_at_cancel < abs(_LONG_SCROLL_NOTCHES)
+    assert sent_later == sent_at_cancel, "no wheel input may follow a finished cancel"
+
+
+def test_input_runs_again_after_a_cancelled_action() -> None:
+    instance, fake, _ = _fake_system()
+
+    async def scenario() -> int:
+        await _start_then_cancel_long_scroll(instance)
+        before = _scroll_count(fake)
+        await input_actions._run_input(instance, instance.scroll, _SHORT_SCROLL_NOTCHES)
+        return _scroll_count(fake) - before
+
+    assert asyncio.run(scenario()) == abs(_SHORT_SCROLL_NOTCHES)
+
+
 def test_send_key_instant_is_one_raw_press() -> None:
     for key, expected in (
         ("enter", ("enter",)),

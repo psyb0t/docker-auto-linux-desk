@@ -2,6 +2,12 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.5.2] 2026-12-19
+
+### Fixed
+
+- Cancelling an input action did not stop it. Mouse, wheel and keyboard input runs in a worker thread, and the 0.5.1 cancel on client disconnect ended only the request. The thread kept sending input after the request lock was released, so the next action drove the X server at the same time and hung while the server spun at full CPU. A long `scroll` whose client timed out was enough to cause it. Every pause and every replayed input event now checks a stop flag, so a cancelled action stops within about 50 ms, and the request lock is released only after its input has stopped.
+
 ## [0.5.1] 2026-12-08
 
 ### Fixed

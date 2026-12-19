@@ -4,7 +4,9 @@ Plans come from human_mouse, human_keyboard and human_scroll; this module
 replays them against the X server through XTest, timing each event against
 an absolute deadline so scheduling jitter does not accumulate. Every method
 blocks until its input is done; callers on the event loop run them in a
-worker thread.
+worker thread. A worker thread cannot be cancelled from the event loop, so
+every pause and every replayed event checks a stop flag: stop_input() makes
+the running method raise InputCancelled within one poll interval.
 """
 
 from __future__ import annotations
@@ -13,6 +15,7 @@ import math
 import os
 import random
 import subprocess
+import threading
 import time
 from collections.abc import Callable
 
@@ -31,6 +34,9 @@ _XDOTOOL_TIMEOUT_S = 5.0
 # Lateness past which a stalled replay shifts its schedule instead of
 # catching up in a burst.
 _MAX_LATENESS_S = 0.004
+
+# Longest stretch a pause sleeps before it checks the stop flag again.
+_STOP_POLL_S = 0.05
 
 _WHEEL_UP = 1
 _WHEEL_DOWN = -1
@@ -62,6 +68,10 @@ class InputError(Exception):
     """OS-level input could not be delivered."""
 
 
+class InputCancelled(Exception):
+    """Input stopped part-way because stop_input() was called."""
+
+
 def _get_default_resolution() -> tuple[int, int]:
     """Get default resolution from XVFB_RESOLUTION env var (WxH format)."""
     xvfb_res = os.environ.get("XVFB_RESOLUTION", "1920x1080")
@@ -88,6 +98,27 @@ class System:
         # One consistent "person" per process.
         self.mouse_profile = human_mouse.MouseProfile.sample(self._rng)
         self.typing_profile = human_keyboard.TypingProfile.sample(self._rng)
+        self._stop = threading.Event()
+
+    def begin_input(self) -> None:
+        """Clear an earlier stop request before new input starts."""
+        self._stop.clear()
+
+    def stop_input(self) -> None:
+        """Make the input running in a worker thread raise InputCancelled."""
+        self._stop.set()
+
+    def _sleep(self, seconds: float) -> None:
+        # Short steps through time.sleep: a stop request ends a long pause
+        # quickly, and tests can still swap in a fake clock.
+        deadline = time.perf_counter() + seconds
+        while True:
+            if self._stop.is_set():
+                raise InputCancelled("input stopped")
+            remaining = deadline - time.perf_counter()
+            if remaining <= 0:
+                return
+            time.sleep(min(remaining, _STOP_POLL_S))
 
     @property
     def rng(self) -> random.Random:
@@ -167,9 +198,8 @@ class System:
         start = time.perf_counter()
         for at, action in timeline:
             due = start + at
-            now = time.perf_counter()
-            if now < due:
-                time.sleep(due - now)
+            # Also called with no time left, so every event checks for a stop.
+            self._sleep(due - time.perf_counter())
             action()
             delivered = time.perf_counter()
             if delivered - due > _MAX_LATENESS_S:
@@ -258,11 +288,11 @@ class System:
             self.move_mouse(x, y, duration, width, height, profile)
         px, py = (int(value) for value in self._pyautogui.position())
         plan = human_mouse.plan_click(self._rng, profile or self.mouse_profile)
-        time.sleep(plan.pre_press_s)
+        self._sleep(plan.pre_press_s)
         self._pyautogui.mouseDown(px, py, button=button)
-        time.sleep(plan.hold_s)
+        self._sleep(plan.hold_s)
         self._pyautogui.mouseUp(px, py, button=button)
-        time.sleep(human_mouse.plan_post_release(self._rng))
+        self._sleep(human_mouse.plan_post_release(self._rng))
         return self.viewport_coords(px, py)
 
     def double_click(
@@ -281,16 +311,16 @@ class System:
         active_profile = profile or self.mouse_profile
         first = human_mouse.plan_click(self._rng, active_profile)
         second = human_mouse.plan_click(self._rng, active_profile)
-        time.sleep(first.pre_press_s)
+        self._sleep(first.pre_press_s)
         px, py = (int(value) for value in self._pyautogui.position())
         self._pyautogui.mouseDown(px, py)
-        time.sleep(min(first.hold_s, _DOUBLE_CLICK_FIRST_HOLD_MAX_S))
+        self._sleep(min(first.hold_s, _DOUBLE_CLICK_FIRST_HOLD_MAX_S))
         self._pyautogui.mouseUp(px, py)
-        time.sleep(self._rng.uniform(*_DOUBLE_CLICK_GAP_RANGE_S))
+        self._sleep(self._rng.uniform(*_DOUBLE_CLICK_GAP_RANGE_S))
         self._pyautogui.mouseDown(px, py)
-        time.sleep(second.hold_s)
+        self._sleep(second.hold_s)
         self._pyautogui.mouseUp(px, py)
-        time.sleep(human_mouse.plan_post_release(self._rng))
+        self._sleep(human_mouse.plan_post_release(self._rng))
         return self.viewport_coords(px, py)
 
     def mouse_down(self, button: str = "left") -> tuple[int, int]:
@@ -338,20 +368,20 @@ class System:
     ) -> tuple[int, int]:
         pyautogui = self._pyautogui
         plan = human_mouse.plan_click(self._rng, profile)
-        time.sleep(plan.pre_press_s)
+        self._sleep(plan.pre_press_s)
         px, py = (int(v) for v in pyautogui.position())
         pyautogui.mouseDown(px, py)
         if plan.wobble is None:
-            time.sleep(plan.hold_s)
+            self._sleep(plan.hold_s)
         else:
             at, dx, dy = plan.wobble
             dx, dy = human_mouse.slip_away((dx, dy), self._aim_offset)
-            time.sleep(at)
+            self._sleep(at)
             self._post_move(px + dx, py + dy)
-            time.sleep(max(plan.hold_s - at, 0.0))
+            self._sleep(max(plan.hold_s - at, 0.0))
         rx, ry = (int(v) for v in pyautogui.position())
         pyautogui.mouseUp(rx, ry)
-        time.sleep(human_mouse.plan_post_release(self._rng))
+        self._sleep(human_mouse.plan_post_release(self._rng))
         return self.viewport_coords(px, py)
 
     def scroll(
@@ -467,7 +497,7 @@ class System:
         for at in starts:
             remaining = pause_started + at - time.perf_counter()
             if remaining > 0:
-                time.sleep(remaining)
+                self._sleep(remaining)
             if time.perf_counter() >= deadline:
                 break
             self.drift(bounds, drift_distance, profile)
@@ -475,7 +505,7 @@ class System:
 
         remaining = deadline - time.perf_counter()
         if remaining > 0:
-            time.sleep(remaining)
+            self._sleep(remaining)
         landed_at = self.pointer_position()
         return {
             "elapsed": time.perf_counter() - started,
@@ -506,7 +536,7 @@ class System:
         rng = self._rng
         for name in keys[:-1]:
             self._pyautogui.keyDown(name)
-            time.sleep(
+            self._sleep(
                 human_mouse.lognormal(
                     rng, _COMBO_GAP_MEDIAN_S, _COMBO_GAP_SIGMA, _COMBO_GAP_RANGE_S
                 )
@@ -518,13 +548,13 @@ class System:
                 key_hold * _KEY_HOLD_CUSTOM_FLOOR_FRAC,
                 key_hold * _KEY_HOLD_CUSTOM_CEIL_FRAC,
             )
-        time.sleep(
+        self._sleep(
             human_mouse.lognormal(rng, key_hold or _KEY_HOLD_MEDIAN_S, _KEY_HOLD_SIGMA, hold_range)
         )
         for name in reversed(keys):
             self._pyautogui.keyUp(name)
             if name != keys[0]:
-                time.sleep(
+                self._sleep(
                     human_mouse.lognormal(
                         rng, _COMBO_GAP_MEDIAN_S, _COMBO_GAP_SIGMA, _COMBO_GAP_RANGE_S
                     )

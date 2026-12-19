@@ -7,7 +7,9 @@ area, such as a browser viewport.
 OS-level input blocks for as long as a human would take, so it runs in a
 worker thread and the event loop keeps serving health checks, screenshots
 and MCP while it plays. Actions are still serialized by the request lock,
-so only one thread drives the X server at a time.
+so only one thread drives the X server at a time. Cancelling an action
+stops its thread and waits for it, so the lock is released only after the
+input has stopped.
 """
 
 from __future__ import annotations
@@ -23,9 +25,51 @@ from autolinuxdesk.human_keyboard import TypingProfile
 from autolinuxdesk.human_mouse import MouseProfile
 from autolinuxdesk.logger import get_logger
 from autolinuxdesk.surface import Surface
-from autolinuxdesk.system import InputError, System
+from autolinuxdesk.system import InputCancelled, InputError, System
 
 log = get_logger(__name__)
+
+# How long a cancelled action waits for its input thread to stop. The thread
+# checks its stop flag every 50 ms, so this only runs out when the X server
+# itself is stuck.
+_INPUT_STOP_GRACE_S = 5.0
+
+
+async def _run_input(system: System, method: Callable[..., Any], *args: Any) -> Any:
+    """Run a blocking System method in a worker thread and stop it on cancel.
+
+    Cancelling the awaiting task cannot stop a thread, and a thread that
+    keeps sending input after its request was cancelled shares the X
+    connection with the next action, which then hangs. On cancel this asks
+    the thread to stop and waits for it before the cancellation goes on.
+    Systems without begin_input and stop_input (test doubles, older plugins)
+    run as before.
+    """
+    begin = getattr(system, "begin_input", None)
+    if begin is not None:
+        begin()
+    worker = asyncio.ensure_future(asyncio.to_thread(method, *args))
+    try:
+        return await asyncio.shield(worker)
+    except asyncio.CancelledError:
+        stop = getattr(system, "stop_input", None)
+        if stop is not None:
+            stop()
+        try:
+            await asyncio.wait_for(asyncio.shield(worker), _INPUT_STOP_GRACE_S)
+        except InputCancelled:
+            log.info("input stopped after cancel", extra={"method": method.__name__})
+        except TimeoutError:
+            log.error(
+                "input thread did not stop after cancel",
+                extra={"method": method.__name__, "grace_s": _INPUT_STOP_GRACE_S},
+            )
+        except InputError as error:
+            log.warning(
+                "input failed while stopping after cancel",
+                extra={"method": method.__name__, "error": str(error)},
+            )
+        raise
 
 
 class InputActionError(Exception):
@@ -193,7 +237,7 @@ async def mouse_move(cmd: dict, surface: Surface, system: System) -> dict:
     duration, width, height = _target(cmd)
     profile = _mouse_profile(cmd, system)
     await surface.refresh_offset(system)
-    landed = await asyncio.to_thread(system.move_mouse, x, y, duration, width, height, profile)
+    landed = await _run_input(system, system.move_mouse, x, y, duration, width, height, profile)
     return {"moved_to": _point(cmd["x"], cmd["y"]), "landed_at": _point(*landed)}
 
 
@@ -202,7 +246,7 @@ async def mouse_click(cmd: dict, surface: Surface, system: System) -> dict:
     duration, width, height = _target(cmd)
     profile = _mouse_profile(cmd, system)
     await surface.refresh_offset(system)
-    clicked = await asyncio.to_thread(system.click, x, y, duration, width, height, profile)
+    clicked = await _run_input(system, system.click, x, y, duration, width, height, profile)
     if x is None:
         return {"clicked_at": "current", "landed_at": _point(*clicked)}
     return {"clicked_at": _point(cmd["x"], cmd["y"]), "landed_at": _point(*clicked)}
@@ -213,7 +257,7 @@ async def system_click(cmd: dict, surface: Surface, system: System) -> dict:
     duration, width, height = _target(cmd)
     profile = _mouse_profile(cmd, system)
     await surface.refresh_offset(system)
-    clicked = await asyncio.to_thread(system.click, x, y, duration, width, height, profile)
+    clicked = await _run_input(system, system.click, x, y, duration, width, height, profile)
     return {"system_clicked": _point(cmd["x"], cmd["y"]), "landed_at": _point(*clicked)}
 
 
@@ -226,7 +270,8 @@ async def system_double_click(cmd: dict, surface: Surface, system: System) -> di
     duration, width, height = _target(cmd)
     profile = _mouse_profile(cmd, system)
     await surface.refresh_offset(system)
-    clicked = await asyncio.to_thread(
+    clicked = await _run_input(
+        system,
         system.double_click,
         x,
         y,
@@ -243,7 +288,8 @@ async def system_right_click(cmd: dict, surface: Surface, system: System) -> dic
     duration, width, height = _target(cmd)
     profile = _mouse_profile(cmd, system)
     await surface.refresh_offset(system)
-    clicked = await asyncio.to_thread(
+    clicked = await _run_input(
+        system,
         system.button_click,
         "right",
         x,
@@ -264,7 +310,8 @@ async def system_mouse_down(cmd: dict, surface: Surface, system: System) -> dict
         if x is not None:
             duration, width, height = _target(cmd)
             profile = _mouse_profile(cmd, system)
-            await asyncio.to_thread(
+            await _run_input(
+                system,
                 system.move_mouse,
                 x,
                 y,
@@ -273,7 +320,7 @@ async def system_mouse_down(cmd: dict, surface: Surface, system: System) -> dict
                 height,
                 profile,
             )
-        point = await asyncio.to_thread(system.mouse_down, button)
+        point = await _run_input(system, system.mouse_down, button)
     except InputError as error:
         raise InputActionError(str(error)) from error
     return {"button": button, "down_at": _point(*point)}
@@ -285,8 +332,8 @@ async def system_mouse_up(cmd: dict, surface: Surface, system: System) -> dict:
     try:
         x, y = _xy(cmd, required=False)
         if x is not None:
-            await asyncio.to_thread(system.move_mouse, x, y)
-        point = await asyncio.to_thread(system.mouse_up, button)
+            await _run_input(system, system.move_mouse, x, y)
+        point = await _run_input(system, system.mouse_up, button)
     except InputError as error:
         raise InputActionError(str(error)) from error
     return {"button": button, "up_at": _point(*point)}
@@ -299,7 +346,8 @@ async def system_drag(cmd: dict, surface: Surface, system: System) -> dict:
     target_y = _number(cmd, "target_y", required=True)
     profile = _mouse_profile(cmd, system)
     await surface.refresh_offset(system)
-    landed = await asyncio.to_thread(
+    landed = await _run_input(
+        system,
         system.drag,
         source_x,
         source_y,
@@ -322,7 +370,7 @@ async def scroll(cmd: dict, surface: Surface, system: System) -> dict:
     notch_gap = _bounded(cmd, "notch_gap", _NOTCH_GAP_BOUNDS_S)
     if x is not None:
         await surface.refresh_offset(system)
-    await asyncio.to_thread(system.scroll, amount, x, y, notch_gap)
+    await _run_input(system, system.scroll, amount, x, y, notch_gap)
     return {"scrolled": amount}
 
 
@@ -334,7 +382,7 @@ async def send_key(cmd: dict, surface: Surface, system: System) -> dict:
     instant = _flag(cmd, "instant", False)
     if instant and key_hold is not None:
         raise InputActionError("key_hold cannot be used with instant")
-    await asyncio.to_thread(system.send_key, key, key_hold, instant)
+    await _run_input(system, system.send_key, key, key_hold, instant)
     return {"send_key": key}
 
 
@@ -362,7 +410,7 @@ async def _pointer_into_viewport(surface: Surface, system: System) -> tuple[int,
     tx = left + (right - left) * rng.uniform(*_POINTER_HOME_FRAC)
     ty = top + (bottom - top) * rng.uniform(*_POINTER_HOME_FRAC)
     log.debug("pointer outside surface, moving onto it", extra={"x": px, "y": py})
-    await asyncio.to_thread(system.move_mouse, tx, ty, None, size["w"] / 2, size["h"] / 2)
+    await _run_input(system, system.move_mouse, tx, ty, None, size["w"] / 2, size["h"] / 2)
     return bounds
 
 
@@ -441,7 +489,8 @@ async def human_pause(cmd: dict, surface: Surface, system: System) -> dict:
     bounds, park = _pause_bounds(cmd, viewport_bounds)
     if not drift:
         drift_interval = None
-    result = await asyncio.to_thread(
+    result = await _run_input(
+        system,
         system.human_pause,
         duration,
         bounds,
@@ -471,7 +520,7 @@ async def _reading_pause(
         return
     loop = asyncio.get_running_loop()
     started = loop.time()
-    await asyncio.to_thread(system.drift, bounds)
+    await _run_input(system, system.drift, bounds)
     remaining = pause - (loop.time() - started)
     if remaining > 0:
         await asyncio.sleep(remaining)
@@ -487,14 +536,14 @@ async def _scroll_y(surface: Surface) -> float:
 async def _scroll_to_top(surface: Surface, system: System) -> bool:
     is_editing = await surface.editable_focused()
     if not is_editing:
-        await asyncio.to_thread(system.send_key, _KEY_HOME)
+        await _run_input(system, system.send_key, _KEY_HOME)
         return await _wait_for_top(surface)
     # Home would move the caret instead, so flick back up with the wheel.
     for _ in range(_SCROLL_TOP_MAX_GESTURES):
         if await _scroll_y(surface) <= 0:
             return True
         notches = system.rng.randint(*_SCROLL_TOP_FLICK_NOTCHES)
-        await asyncio.to_thread(system.scroll_gesture, notches, _WHEEL_UP)
+        await _run_input(system, system.scroll_gesture, notches, _WHEEL_UP)
     return await _wait_for_top(surface)
 
 
@@ -540,7 +589,7 @@ async def scroll_to_bottom_humanized(cmd: dict, surface: Surface, system: System
     while gestures < max_gestures:
         before = await _scroll_y(surface)
         size = human_scroll.gesture_size(rng, bounds=(min_clicks, max_clicks))
-        await asyncio.to_thread(system.scroll_gesture, size, _WHEEL_DOWN, notch_gap)
+        await _run_input(system, system.scroll_gesture, size, _WHEEL_DOWN, notch_gap)
         gestures += 1
         await _reading_pause(delay, drift_p, bounds, system)
         after = await _scroll_y(surface)
@@ -555,7 +604,7 @@ async def scroll_to_bottom_humanized(cmd: dict, surface: Surface, system: System
         wants_back = rng.random() < scroll_back_p
         if wants_back and scroll_backs < human_scroll.SCROLL_BACK_MAX_PER_PAGE:
             notches = human_scroll.scroll_back_notches(rng)
-            await asyncio.to_thread(system.scroll_gesture, notches, _WHEEL_UP, notch_gap)
+            await _run_input(system, system.scroll_gesture, notches, _WHEEL_UP, notch_gap)
             await asyncio.sleep(human_scroll.scroll_back_pause(rng, delay))
             scroll_backs += 1
 
@@ -628,7 +677,7 @@ async def system_type(cmd: dict, surface: Surface, system: System) -> dict:
     allowed = requested_rate > 0 and (guard is None or guard.is_allowed)
     typo_rate = requested_rate if allowed else 0.0
     try:
-        await asyncio.to_thread(system.system_type, text, None, typo_rate, profile)
+        await _run_input(system, system.system_type, text, None, typo_rate, profile)
         if typo_rate and guard is not None:
             await guard.verify(text)
     except InputError as e:
@@ -689,7 +738,7 @@ async def paste_text(
                         rng, _PASTE_GAP_MEDIAN_S, _PASTE_GAP_SIGMA, _PASTE_GAP_RANGE_S
                     )
                 )
-            await asyncio.to_thread(system.send_key, key)
+            await _run_input(system, system.send_key, key)
     except InputError as error:
         raise InputActionError(str(error)) from error
     result: dict[str, Any] = {"pasted_len": len(text), "replaced": replace}
